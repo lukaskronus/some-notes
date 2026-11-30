@@ -1,11 +1,14 @@
 -- hls_png_proxy.lua
--- Dual-layer interception: catches the playlist, and catches stray segments as a fallback.
+-- Automatic local proxy for HLS streams whose segments are wrapped in
+-- image containers (PNG/JPEG/GIF/WebP) or base64 text chunks.
+-- Place the matching platform binary (hls_png_proxy or hls_png_proxy.exe)
+-- in the same directory as this script.
 
 local utils = require 'mp.utils'
 local msg   = require 'mp.msg'
 
 local PORT = 12082
-local proxy_state = "stopped"
+local proxy_state = "stopped"   -- stopped | starting | ready
 
 local function urlencode(str)
     if not str then return "" end
@@ -13,118 +16,122 @@ local function urlencode(str)
     str = str:gsub("([^%w %-%_%.%~])", function(c)
         return string.format("%%%02X", string.byte(c))
     end)
-    str = str:gsub(" ", "+")
-    return str
+    return (str:gsub(" ", "+"))
 end
 
 local function get_referer()
-    local headers = mp.get_property("http-header-fields", "")
-    if not headers or headers == "" then return "" end
-    return headers:match("[Rr]eferer:%s*([^,;\r\n]+)") or ""
+    local fields = mp.get_property_native("http-header-fields", {})
+    if type(fields) == "table" then
+        for _, h in ipairs(fields) do
+            local v = h:match("^[Rr]eferer:%s*(.+)$")
+            if v then return v end
+        end
+    end
+    return ""
 end
 
 local function get_proxy_path()
-    local script_dir = mp.get_script_directory()
-    if not script_dir or script_dir == "" then
-        script_dir = mp.command_native({"expand-path", "~~/scripts/"})
+    local dir = mp.get_script_directory()
+    if not dir or dir == "" then
+        dir = mp.command_native({"expand-path", "~~/scripts/"})
     end
     local platform = mp.get_property_native("platform")
     local name = (platform == "windows") and "hls_png_proxy.exe" or "hls_png_proxy"
-    return utils.join_path(script_dir, name)
+    return utils.join_path(dir, name)
 end
 
-local function sleep(seconds)
-    local t0 = mp.get_time()
-    while mp.get_time() - t0 < seconds do end
+-- Lightweight readiness probe against the proxy health endpoint.
+local function probe_ready()
+    local res = mp.command_native({
+        name = "subprocess",
+        playback_only = false,
+        capture_stdout = true,
+        capture_stderr = false,
+        args = {
+            "curl", "-s", "-m", "0.2",
+            string.format("http://127.0.0.1:%d/health", PORT)
+        },
+    })
+    if type(res) == "table" and res.status == 0 and res.stdout and res.stdout:find("OK") then
+        return true
+    end
+    return false
 end
 
 local function ensure_proxy()
     if proxy_state == "ready" then return true end
-    
-    if proxy_state == "starting" then
-        for i = 1, 5 do
-            sleep(0.05)
-            if proxy_state == "ready" then return true end
-        end
-        return false
-    end
-
+    if proxy_state == "starting" then return false end
     proxy_state = "starting"
-    local proxy_bin = get_proxy_path()
 
-    local f = io.open(proxy_bin, "rb")
+    local bin = get_proxy_path()
+    local f = io.open(bin, "rb")
     if not f then
-        msg.error("Native proxy binary not found: " .. proxy_bin)
+        msg.error("proxy binary not found: " .. bin)
         proxy_state = "stopped"
         return false
     end
     f:close()
 
-    msg.info("Starting native HLS PNG Proxy on port " .. PORT .. "...")
-    
+    -- The proxy process is left running after mpv exits. This is intentional:
+    -- it is lightweight, avoids startup latency on subsequent launches, and
+    -- a second instance simply fails to bind (the existing one continues to
+    -- serve). Kill it manually if desired.
+    msg.info("starting proxy on :" .. PORT)
     mp.command_native_async({
         name = "subprocess",
         playback_only = false,
-        detach = false,
+        detach = true,          -- fire-and-forget; we do not track the PID
         capture_stdout = false,
         capture_stderr = false,
-        args = { proxy_bin, tostring(PORT) },
+        args = { bin, tostring(PORT) },
     })
 
-    sleep(0.2)
-    proxy_state = "ready"
-    msg.info("Proxy is ready.")
+    -- Poll briefly for readiness; fall back to a short timeout so the first
+    -- request is not blocked forever if the probe fails for any reason.
+    local attempts = 0
+    local function try_ready()
+        attempts = attempts + 1
+        if probe_ready() or attempts >= 8 then
+            proxy_state = "ready"
+            return
+        end
+        mp.add_timeout(0.15, try_ready)
+    end
+    mp.add_timeout(0.1, try_ready)
     return true
 end
 
 local function cleanup()
-    if proxy_state ~= "stopped" then
-        msg.info("mpv exiting – native proxy will be terminated")
-    end
+    -- Intentionally do not kill the proxy; see comment in ensure_proxy.
     proxy_state = "stopped"
 end
-
 mp.register_event("shutdown", cleanup)
 
+-- Universal interception: any external http(s) URL gets proxied.
+-- The server sniffs the payload and picks the right MIME, so we do not
+-- need to guess extensions here.
 mp.add_hook("on_load", 10, function()
     local url = mp.get_property("stream-open-filename", "")
     if not url or url == "" then return end
 
-    local lower_url = url:lower()
-    local is_external = url:find("^https?://") and not url:find("127%.0%.0%.1") and not url:find("localhost")
+    local l = url:lower()
+    if not l:find("^https?://") then return end
+    if l:find("127%.0%.0%.1") or l:find("localhost") then return end
+    if not ensure_proxy() then return end
 
-    if not is_external then return end
-
-    local endpoint = nil
-    
-    -- Layer 1: Intercept the playlist
-    if lower_url:find("%.m3u8") or lower_url:find("%.m3u") or lower_url:find("playlist") then
+    -- /m3u8 for playlists; /media for everything else (sniffer + unwrapper).
+    local path = l:gsub("%?.*$", "")
+    local endpoint = "media"
+    if path:find("%.m3u8$") or path:find("%.m3u$") or path:find("playlist") then
         endpoint = "m3u8"
-    -- Layer 2: Fallback intercept for disguised segments (if proxy rewrite missed one)
-    elseif lower_url:find("%.png") or lower_url:find("%.jpg") or lower_url:find("%.jpeg") or lower_url:find("%.webp") or lower_url:find("%.ts") then
-        endpoint = "ts"
     end
 
-    if endpoint then
-        if not ensure_proxy() then
-            msg.error("Cannot start proxy. Falling back to original URL.")
-            return
-        end
+    local ref = get_referer()
+    local ua  = mp.get_property("user-agent", "")
+    local proxy = string.format(
+        "http://127.0.0.1:%d/%s?url=%s&referer=%s&ua=%s",
+        PORT, endpoint, urlencode(url), urlencode(ref), urlencode(ua))
 
-        local referer = get_referer()
-        local ua      = mp.get_property("user-agent", "")
-
-        msg.info("Intercepted " .. endpoint .. " for PNG Bypass: " .. url)
-        
-        local proxy_url = string.format(
-            "http://127.0.0.1:%d/%s?url=%s&referer=%s&ua=%s",
-            PORT,
-            endpoint,
-            urlencode(url),
-            urlencode(referer),
-            urlencode(ua)
-        )
-
-        mp.set_property("stream-open-filename", proxy_url)
-    end
+    msg.info("proxying " .. endpoint .. ": " .. url)
+    mp.set_property("stream-open-filename", proxy)
 end)
